@@ -825,8 +825,23 @@ class TelegramApi:
 
     def call(self, method, payload=None):
         data = urllib.parse.urlencode(payload or {}).encode()
+        return self._post(method, data, "application/x-www-form-urlencoded")
+
+    def call_with_file(self, method, payload, field, filename, content):
+        """POSTs payload plus one file (bytes) as multipart/form-data, as
+        sendDocument needs."""
+        boundary = "----tcc" + "".join(random.choices(string.ascii_letters + string.digits, k=24))
+        parts = []
+        for name, value in (payload or {}).items():
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'
+                     "Content-Type: text/plain; charset=utf-8\r\n\r\n".encode() + content + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        return self._post(method, b"".join(parts), f"multipart/form-data; boundary={boundary}")
+
+    def _post(self, method, data, content_type):
         headers = {
-            "Content-Type": "application/x-www-form-urlencoded",
+            "Content-Type": content_type,
             "Content-Length": str(len(data)),
             "Connection": "keep-alive",
         }
@@ -865,6 +880,10 @@ SEND_API = TelegramApi()
 def api(method, payload=None):
     client = POLL_API if method == "getUpdates" else SEND_API
     return client.call(method, payload)
+
+
+def api_with_file(method, payload, field, filename, content):
+    return SEND_API.call_with_file(method, payload, field, filename, content)
 
 
 def _friendly_claude_error(error):
@@ -1425,20 +1444,14 @@ def send_terminal(text):
 # 4096 Unicode code points (Python len, not UTF-16 units: 4096 emoji pass,
 # 4097 ASCII fail), counted after Telegram strips leading/trailing whitespace.
 TELEGRAM_MAX_CHARS = 4096
-# A longer reply is sent as at most this many messages; past that, the last
-# one says how much was left out instead of flooding the chat.
+# A longer reply is sent as at most this many messages; past that, it goes
+# out as a reply.txt document with a first-part preview.
 MAX_REPLY_PARTS = int(os.environ.get("TELEGRAM_CLAUDE_MAX_REPLY_PARTS", "10"))
 
 
-def split_message(text, limit=TELEGRAM_MAX_CHARS, max_parts=MAX_REPLY_PARTS):
-    """Splits text into messages Telegram accepts, at line breaks where
-    possible. Parts of a split reply end with an `(i/n)` marker; a reply
-    longer than max_parts messages ends with an explicit omission notice
-    instead of being silently cut."""
-    text = text.strip()
-    if len(text) <= limit:
-        return [text]
-    room = limit - len(f"\n({max_parts}/{max_parts})")
+def _chunks(text, room):
+    """Cuts stripped text into pieces of at most room characters, at a line
+    break where possible, else a space, else hard."""
     chunks = []
     while text:
         if len(text) <= room:
@@ -1451,7 +1464,30 @@ def split_message(text, limit=TELEGRAM_MAX_CHARS, max_parts=MAX_REPLY_PARTS):
             cut = room
         chunks.append(text[:cut].rstrip())
         text = text[cut:].strip()
-    chunks = [c for c in chunks if c]
+    return [c for c in chunks if c]
+
+
+def _room(limit, max_parts):
+    return limit - len(f"\n({max_parts}/{max_parts})")
+
+
+def needs_file(text, limit=TELEGRAM_MAX_CHARS, max_parts=MAX_REPLY_PARTS):
+    """True when text would take more than max_parts messages."""
+    text = text.strip()
+    return len(text) > limit and len(_chunks(text, _room(limit, max_parts))) > max_parts
+
+
+def split_message(text, limit=TELEGRAM_MAX_CHARS, max_parts=MAX_REPLY_PARTS):
+    """Splits text into messages Telegram accepts, at line breaks where
+    possible. Parts of a split reply end with an `(i/n)` marker; a reply
+    longer than max_parts messages ends with an explicit omission notice
+    instead of being silently cut (reply() sends such a reply as a file
+    instead, and uses this only if the upload fails)."""
+    text = text.strip()
+    if len(text) <= limit:
+        return [text]
+    room = _room(limit, max_parts)
+    chunks = _chunks(text, room)
     if len(chunks) > max_parts:
         left = sum(len(c) for c in chunks[max_parts - 1:])
         notice = f"\n[... {left} more characters not shown]"
@@ -1460,23 +1496,49 @@ def split_message(text, limit=TELEGRAM_MAX_CHARS, max_parts=MAX_REPLY_PARTS):
     return [f"{c}\n({i}/{len(chunks)})" for i, c in enumerate(chunks, 1)]
 
 
-def reply(chat_id, text, thread_id=None, buttons=None, columns=1):
-    """buttons, if given, is [(label, callback_data), ...], packed columns
-    per row (default: one per row -- wide labels like tmux target names
-    need the room; short ones, e.g. /help's action buttons, look better
-    packed two or three per row). Text over Telegram's limit goes out as
-    several messages (split_message); the buttons ride on the last one."""
-    parts = split_message(text)
+def _keyboard(buttons, columns):
+    rows = [buttons[i:i + columns] for i in range(0, len(buttons), columns)]
+    keyboard = [[{"text": label, "callback_data": data} for label, data in row] for row in rows]
+    return json.dumps({"inline_keyboard": keyboard})
+
+
+def _send_parts(chat_id, parts, thread_id, buttons, columns):
     for index, part in enumerate(parts):
         # Plain text avoids Telegram markup interpretation of terminal output.
         payload = {"chat_id": chat_id, "text": part}
         if thread_id is not None:
             payload["message_thread_id"] = thread_id
         if buttons and index == len(parts) - 1:
-            rows = [buttons[i:i + columns] for i in range(0, len(buttons), columns)]
-            keyboard = [[{"text": label, "callback_data": data} for label, data in row] for row in rows]
-            payload["reply_markup"] = json.dumps({"inline_keyboard": keyboard})
+            payload["reply_markup"] = _keyboard(buttons, columns)
         api("sendMessage", payload)
+
+
+def reply(chat_id, text, thread_id=None, buttons=None, columns=1):
+    """buttons, if given, is [(label, callback_data), ...], packed columns
+    per row (default: one per row -- wide labels like tmux target names
+    need the room; short ones, e.g. /help's action buttons, look better
+    packed two or three per row). Text over Telegram's limit goes out as
+    several messages (split_message); text over MAX_REPLY_PARTS messages
+    goes out as its first part plus the whole text as reply.txt. The
+    buttons ride on the last message."""
+    if not needs_file(text):
+        _send_parts(chat_id, split_message(text), thread_id, buttons, columns)
+        return
+    text = text.strip()
+    head = _chunks(text, TELEGRAM_MAX_CHARS - 200)[0]
+    _send_parts(chat_id, [f"{head}\n[... {len(text)} characters in all: full reply in reply.txt below]"],
+                thread_id, None, columns)
+    payload = {"chat_id": chat_id, "caption": f"Full reply, {len(text)} characters"}
+    if thread_id is not None:
+        payload["message_thread_id"] = thread_id
+    if buttons:
+        payload["reply_markup"] = _keyboard(buttons, columns)
+    try:
+        api_with_file("sendDocument", payload, "document", "reply.txt", text.encode())
+    except (RuntimeError, http.client.HTTPException, OSError) as error:
+        # e.g. over the Bot API's 50 MB upload limit: still say what is missing.
+        _send_parts(chat_id, [f"⚠️ reply.txt upload failed ({error}): {len(text) - len(head)} characters not shown."],
+                    thread_id, buttons, columns)
 
 
 def register_bot_commands():

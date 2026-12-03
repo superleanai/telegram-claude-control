@@ -66,6 +66,44 @@ class SplitMessageTests(unittest.TestCase):
         self.assertTrue(all(p["message_thread_id"] == 7 for p in sent))
 
 
+    def test_reply_past_max_parts_sends_preview_and_file(self):
+        sent, files = [], []
+        text = "y\n" * 100000
+        with mock.patch.object(controller, "api", lambda method, payload=None: sent.append(payload)), \
+             mock.patch.object(controller, "api_with_file",
+                               lambda method, payload, field, name, content: files.append((method, payload, name, content))):
+            controller.reply(1, text, thread_id=7, buttons=[("ok", "/ok")])
+        self.assertEqual(len(sent), 1)
+        self.assertLessEqual(len(sent[0]["text"]), self.LIMIT)
+        self.assertIn("full reply in reply.txt", sent[0]["text"])
+        self.assertNotIn("reply_markup", sent[0])
+        [(method, payload, name, content)] = files
+        self.assertEqual((method, name, content), ("sendDocument", "reply.txt", text.strip().encode()))
+        self.assertEqual(payload["message_thread_id"], 7)
+        self.assertIn("reply_markup", payload)
+
+    def test_failed_upload_says_what_is_missing(self):
+        sent = []
+
+        def fail(*args):
+            raise RuntimeError("Request Entity Too Large")
+        with mock.patch.object(controller, "api", lambda method, payload=None: sent.append(payload)), \
+             mock.patch.object(controller, "api_with_file", fail):
+            controller.reply(1, "y\n" * 100000, buttons=[("ok", "/ok")])
+        self.assertEqual(len(sent), 2)
+        self.assertIn("upload failed (Request Entity Too Large)", sent[1]["text"])
+        self.assertIn("reply_markup", sent[1])
+
+    def test_multipart_body(self):
+        api_client = controller.TelegramApi()
+        with mock.patch.object(api_client, "_post", lambda method, data, ctype: (data, ctype)):
+            data, ctype = api_client.call_with_file("sendDocument", {"chat_id": 1}, "document", "reply.txt", "é".encode())
+        boundary = ctype.split("boundary=")[1]
+        self.assertTrue(ctype.startswith("multipart/form-data"))
+        self.assertIn(b'name="chat_id"\r\n\r\n1\r\n', data)
+        self.assertIn(b'filename="reply.txt"', data)
+        self.assertIn("é".encode() + b"\r\n--" + boundary.encode() + b"--", data)
+
 class AgentCardTests(unittest.TestCase):
     def test_card_defaults_and_inbox(self):
         card = controller.agent_card("ops_bot", host="h")

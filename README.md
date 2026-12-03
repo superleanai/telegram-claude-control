@@ -340,7 +340,7 @@ Optional environment variables:
 | `TELEGRAM_CLAUDE_PERMISSION_ASK_TIMEOUT` | `1800` | Seconds a `/task` job stays blocked on its 🔐 Allow/Deny buttons. After that the tool call goes back to Claude Code's normal permission flow. |
 | `TELEGRAM_CLAUDE_USAGE_TIMEOUT` | `30` | Seconds to wait for `/usage` before giving up. |
 | `TELEGRAM_CLAUDE_UNIT` | `telegram-claude-controller.service` | systemd `--user` unit name that `/restart` restarts. |
-| `TELEGRAM_CLAUDE_MAX_REPLY_PARTS` | `10` | A reply over Telegram's 4096-character limit is split into at most this many messages; the last one then says how much was left out. |
+| `TELEGRAM_CLAUDE_MAX_REPLY_PARTS` | `10` | A reply over Telegram's 4096-character limit is split into at most this many messages; a longer one is sent as its first part plus the whole text as `reply.txt`. |
 | `TELEGRAM_CLAUDE_DIFF_PREVIEW_LINES` | `10` | Inline the diff in an edited-file notification when total changed lines (added + removed) is below this; otherwise show only the counts. |
 | `TELEGRAM_CLAUDE_ADDRESS_NAME` | the bot's own Telegram first name | In a **group**, the name plain text must open with for the bot to treat it as a prompt. Set to the empty string to answer every message instead. One-to-one chats are never gated. |
 
@@ -368,9 +368,11 @@ Optional environment variables:
 - A reply longer than Telegram's limit (4096 Unicode code points, measured
   against the Bot API; emoji count as one) is split at line breaks into
   several messages marked `(1/3)`, `(2/3)`, ... Past
-  `TELEGRAM_CLAUDE_MAX_REPLY_PARTS` messages (default 10) the last one says
-  how many characters were left out. `/screen` still shows only the most
-  recent terminal lines.
+  `TELEGRAM_CLAUDE_MAX_REPLY_PARTS` messages (default 10) it is sent as one
+  preview message plus the whole text as a `reply.txt` document; if that
+  upload fails (e.g. over the Bot API's 50 MB limit) a message says how many
+  characters were not shown. `/screen` still shows only the most recent
+  terminal lines.
 
 ## Troubleshooting
 
