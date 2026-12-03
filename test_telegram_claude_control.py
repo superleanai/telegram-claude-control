@@ -245,11 +245,16 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual([c[-1] for c in self.calls[:3]], ["status?", "ping  please", "and this"])
         self.assertEqual(self.names()[3], "reply")
 
-    @unittest.expectedFailure  # one-letter shortcuts expand before the group address gate
     def test_group_chatter_that_looks_like_a_shortcut_runs_nothing(self):
         for text in ("x ls", "c you later", "t is fine", "s"):
             controller.handle(message(text, kind="supergroup"), {"chat_id": OWNER})
         self.assertEqual(self.calls, [])
+
+    def test_an_addressed_group_shortcut_still_expands(self):
+        controller.handle(message("Claude, x uptime", kind="supergroup"), {"chat_id": OWNER})
+        controller.handle(message("@ops_bot t refactor", kind="supergroup"), {"chat_id": OWNER})
+        self.assertEqual(self.calls, [("start_sh", OWNER, 1, None, "uptime"),
+                                      ("start_task", OWNER, 1, None, "refactor")])
 
     def test_empty_address_name_answers_every_group_message(self):
         with mock.patch.object(controller, "ADDRESS_NAME", ""):

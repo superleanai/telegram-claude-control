@@ -1630,6 +1630,14 @@ def handle(message, state):
     if not permitted(chat_id, state):
         # Do not reveal that a controller exists to unapproved chats.
         return
+    if not command.startswith("/") and message.get("chat", {}).get("type", "private") != "private":
+        # In a group, stay quiet unless actually spoken to, and only then read a
+        # one-letter shortcut: "x ls" between two humans must not run a shell.
+        # Explicit /commands are always honoured -- typing one is addressing the bot.
+        for_me, text = addressed(message, text)
+        if not for_me:
+            return
+        command = text.strip()
     command = expand_shortcut(command)
     if command in ("/start", "/help"):
         reply(
@@ -1779,15 +1787,9 @@ def handle(message, state):
             reply(chat_id, "Usage: /ask <prompt>", thread_id)
     elif command.startswith("/"):
         reply(chat_id, "Unknown command. Use /help.", thread_id)
-    elif message.get("chat", {}).get("type", "private") == "private":
-        # Nobody else is in a one-to-one chat, so every message is for the bot.
-        start_ask(chat_id, message["message_id"], thread_id, text)
     else:
-        # In a group, stay quiet unless actually spoken to. Explicit /commands
-        # above are always honoured -- typing one is addressing the bot.
-        for_me, prompt = addressed(message, text)
-        if for_me:
-            start_ask(chat_id, message["message_id"], thread_id, prompt)
+        # A private chat's text, or a group message already found addressed above.
+        start_ask(chat_id, message["message_id"], thread_id, text)
 
 
 def handle_callback(callback_query, state):

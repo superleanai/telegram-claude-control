@@ -115,7 +115,9 @@ to humans talking to each other. Plain text becomes a prompt only when it opens
 with the bot's name (`claude what's the load?`, `Claude: status?`,
 `hey claude - deploy it`), @mentions the bot anywhere, or replies to one of
 the bot's own messages — the name or mention is stripped before Claude sees the
-prompt. An explicit `/command` always counts as addressing it. The name is the
+prompt. An explicit `/command` always counts as addressing it; a one-letter
+shortcut does not, so it works after the name (`claude x uptime`) but plain
+`x ls` between people runs nothing. The name is the
 bot's own Telegram first name by default; override or disable it with
 `TELEGRAM_CLAUDE_ADDRESS_NAME`. One-to-one chats are never gated, since there
 is nobody else there to address.
