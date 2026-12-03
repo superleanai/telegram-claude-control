@@ -1402,8 +1402,7 @@ def run_shell(command):
     except subprocess.TimeoutExpired:
         return f"Command timed out after {SH_TIMEOUT}s"
     output = (result.stdout + result.stderr).strip() or "(no output)"
-    # Telegram messages are capped at 4096 characters.
-    return f"$ {command} (exit {result.returncode})\n{output}"[:4096]
+    return f"$ {command} (exit {result.returncode})\n{output}"  # reply() splits it
 
 
 def run_sh(chat_id, thread_id, command):
@@ -1422,20 +1421,62 @@ def send_terminal(text):
     return typed.returncode == 0 and entered.returncode == 0
 
 
+# Telegram's sendMessage limit, measured against the live Bot API (2026-12-03):
+# 4096 Unicode code points (Python len, not UTF-16 units: 4096 emoji pass,
+# 4097 ASCII fail), counted after Telegram strips leading/trailing whitespace.
+TELEGRAM_MAX_CHARS = 4096
+# A longer reply is sent as at most this many messages; past that, the last
+# one says how much was left out instead of flooding the chat.
+MAX_REPLY_PARTS = int(os.environ.get("TELEGRAM_CLAUDE_MAX_REPLY_PARTS", "10"))
+
+
+def split_message(text, limit=TELEGRAM_MAX_CHARS, max_parts=MAX_REPLY_PARTS):
+    """Splits text into messages Telegram accepts, at line breaks where
+    possible. Parts of a split reply end with an `(i/n)` marker; a reply
+    longer than max_parts messages ends with an explicit omission notice
+    instead of being silently cut."""
+    text = text.strip()
+    if len(text) <= limit:
+        return [text]
+    room = limit - len(f"\n({max_parts}/{max_parts})")
+    chunks = []
+    while text:
+        if len(text) <= room:
+            chunks.append(text)
+            break
+        cut = text.rfind("\n", 0, room + 1)
+        if cut < room // 2:
+            cut = text.rfind(" ", 0, room + 1)
+        if cut < room // 2:
+            cut = room
+        chunks.append(text[:cut].rstrip())
+        text = text[cut:].strip()
+    chunks = [c for c in chunks if c]
+    if len(chunks) > max_parts:
+        left = sum(len(c) for c in chunks[max_parts - 1:])
+        notice = f"\n[... {left} more characters not shown]"
+        last = chunks[max_parts - 1]
+        chunks = chunks[:max_parts - 1] + [last[:room - len(notice)].rstrip() + notice]
+    return [f"{c}\n({i}/{len(chunks)})" for i, c in enumerate(chunks, 1)]
+
+
 def reply(chat_id, text, thread_id=None, buttons=None, columns=1):
     """buttons, if given, is [(label, callback_data), ...], packed columns
     per row (default: one per row -- wide labels like tmux target names
     need the room; short ones, e.g. /help's action buttons, look better
-    packed two or three per row)."""
-    # Plain text avoids Telegram markup interpretation of terminal output.
-    payload = {"chat_id": chat_id, "text": text[:4096]}
-    if thread_id is not None:
-        payload["message_thread_id"] = thread_id
-    if buttons:
-        rows = [buttons[i:i + columns] for i in range(0, len(buttons), columns)]
-        keyboard = [[{"text": label, "callback_data": data} for label, data in row] for row in rows]
-        payload["reply_markup"] = json.dumps({"inline_keyboard": keyboard})
-    api("sendMessage", payload)
+    packed two or three per row). Text over Telegram's limit goes out as
+    several messages (split_message); the buttons ride on the last one."""
+    parts = split_message(text)
+    for index, part in enumerate(parts):
+        # Plain text avoids Telegram markup interpretation of terminal output.
+        payload = {"chat_id": chat_id, "text": part}
+        if thread_id is not None:
+            payload["message_thread_id"] = thread_id
+        if buttons and index == len(parts) - 1:
+            rows = [buttons[i:i + columns] for i in range(0, len(buttons), columns)]
+            keyboard = [[{"text": label, "callback_data": data} for label, data in row] for row in rows]
+            payload["reply_markup"] = json.dumps({"inline_keyboard": keyboard})
+        api("sendMessage", payload)
 
 
 def register_bot_commands():

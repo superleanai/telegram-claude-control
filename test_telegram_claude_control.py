@@ -19,6 +19,51 @@ SPEC.loader.exec_module(controller)
 AGENT_INBOX = pathlib.Path(__file__).resolve().parent.parent / "agent-fleet" / "orchestrator" / "agent_inbox.py"
 
 
+class SplitMessageTests(unittest.TestCase):
+    LIMIT = controller.TELEGRAM_MAX_CHARS
+
+    def test_short_text_is_one_unmarked_message(self):
+        self.assertEqual(controller.split_message("  hello \n"), ["hello"])
+        self.assertEqual(controller.split_message("a" * self.LIMIT), ["a" * self.LIMIT])
+
+    def test_long_text_keeps_everything_in_marked_parts_within_the_limit(self):
+        lines = [f"line {i} " + "x" * 50 for i in range(300)]
+        text = "\n".join(lines)
+        parts = controller.split_message(text)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(p.strip()) <= self.LIMIT for p in parts))
+        self.assertTrue(all(p.endswith(f"({i}/{len(parts)})") for i, p in enumerate(parts, 1)))
+        body = "\n".join(p.rsplit("\n", 1)[0] for p in parts)
+        self.assertEqual(body, text)  # split at line breaks: nothing lost, nothing cut mid-line
+
+    def test_one_unbroken_line_is_cut_hard(self):
+        parts = controller.split_message("a" * (self.LIMIT + 1))
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(sum(len(p.rsplit("\n", 1)[0]) for p in parts), self.LIMIT + 1)
+
+    def test_emoji_counts_as_one_character(self):
+        self.assertEqual(controller.split_message("\U0001f600" * self.LIMIT), ["\U0001f600" * self.LIMIT])
+        self.assertEqual(len(controller.split_message("\U0001f600" * (self.LIMIT + 1))), 2)
+
+    def test_too_many_parts_says_how_much_is_left_out(self):
+        parts = controller.split_message("a\n" * 100000, max_parts=3)
+        self.assertEqual(len(parts), 3)
+        self.assertIn("more characters not shown]", parts[-1])
+        self.assertTrue(all(len(p) <= self.LIMIT for p in parts))
+
+    def test_reply_sends_every_part_and_buttons_on_the_last(self):
+        sent = []
+        saved = controller.api
+        controller.api = lambda method, payload=None: sent.append(payload)
+        try:
+            controller.reply(1, "x\n" * 5000, thread_id=7, buttons=[("ok", "/ok")])
+        finally:
+            controller.api = saved
+        self.assertEqual(len(sent), 3)
+        self.assertEqual([("reply_markup" in p) for p in sent], [False, False, True])
+        self.assertTrue(all(p["message_thread_id"] == 7 for p in sent))
+
+
 class AgentCardTests(unittest.TestCase):
     def test_card_defaults_and_inbox(self):
         card = controller.agent_card("ops_bot", host="h")
