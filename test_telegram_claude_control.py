@@ -1,4 +1,5 @@
-"""Tests for the agent-inbox consumer of telegram-claude-control.py."""
+"""Tests for telegram-claude-control.py: reply splitting, agent card, agent inbox, dispatch and
+access control, job reconciliation at startup, and the polling loop."""
 import importlib.util
 import json
 import os
@@ -6,6 +7,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 TMP = tempfile.TemporaryDirectory()
 CONFIG = pathlib.Path(TMP.name) / "env"
@@ -158,6 +160,163 @@ class AgentInboxTests(unittest.TestCase):
         self.addCleanup(lambda: controller.INBOX_LOCK.release())
         gc.collect()
         self.assertIsNotNone(self.inbox.probe_consumer("claude_pellow"))  # still live
+
+
+OWNER = 5196806573
+STRANGER = 777
+
+
+def message(text, chat=OWNER, kind="private", **extra):
+    return {"chat": {"id": chat, "type": kind}, "message_id": 1, "text": text, **extra}
+
+
+class DispatchTests(unittest.TestCase):
+    """handle(): pairing, the chat gate, and which handler a message reaches. Every handler
+    with a side effect is replaced by a recorder, so nothing reaches Telegram, tmux or claude."""
+
+    def setUp(self):
+        self.calls = []
+        record = lambda name: (lambda *a, **k: self.calls.append((name, *a)))  # noqa: E731
+        for name in ("reply", "start_ask", "start_sh", "start_task", "restart_controller"):
+            patcher = mock.patch.object(controller, name, record(name))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.dict(controller.BOT_IDENTITY, username="ops_bot", id=42, first_name="Claude")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(controller, "ADDRESS_NAME", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def names(self):
+        return [c[0] for c in self.calls]
+
+    def test_unpaired_bot_pairs_only_with_the_right_code(self):
+        state = {}
+        controller.handle(message("/pair wrong"), state)
+        controller.handle(message("hello"), state)
+        self.assertNotIn("chat_id", state)
+        self.assertEqual(self.names(), ["reply", "reply"])
+        self.assertTrue(all("needs pairing" in c[2] for c in self.calls))
+        controller.handle(message("/pair y"), state)  # PAIR_CODE=y in the test config
+        self.assertEqual(state["chat_id"], OWNER)
+        self.assertIn("Paired", self.calls[-1][2])
+
+    def test_a_paired_bot_ignores_every_other_chat_silently(self):
+        state = {"chat_id": OWNER}
+        for text in ("hello", "/sh id", "x id", "/pair y", "/restart"):
+            controller.handle(message(text, chat=STRANGER), state)
+        controller.handle_callback({"id": "q", "data": "/sh id", "message": {"chat": {"id": STRANGER}}}, state)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(state["chat_id"], OWNER)  # a second /pair cannot steal the bot
+
+    def test_owner_private_text_is_a_prompt_and_shortcuts_expand(self):
+        state = {"chat_id": OWNER}
+        controller.handle(message("so what now"), state)  # starts with a shortcut letter, still a prompt
+        controller.handle(message("x ls -la"), state)
+        controller.handle(message("t refactor it"), state)
+        self.assertEqual(self.calls, [("start_ask", OWNER, 1, None, "so what now"),
+                                      ("start_sh", OWNER, 1, None, "ls -la"),
+                                      ("start_task", OWNER, 1, None, "refactor it")])
+
+    def test_expand_shortcut(self):
+        for typed, expected in (("s", "/status"), ("t", "/tasks"), ("t do it", "/task do it"),
+                                ("x", "x"), ("xy z", "xy z"), ("/sh ls", "/sh ls")):
+            self.assertEqual(controller.expand_shortcut(typed), expected, typed)
+
+    def test_restart_flushes_the_offset_before_the_service_is_killed(self):
+        state = {"chat_id": OWNER, "offset": 99}
+        seen = []
+        with mock.patch.object(controller, "restart_controller",
+                               lambda: seen.append(controller.read_state()["offset"])):
+            controller.handle(message("/restart"), state)
+        self.assertEqual(seen, [99])  # else the /restart update is replayed on every boot
+
+    def test_group_text_runs_only_when_addressed(self):
+        state = {"chat_id": OWNER}
+        group = lambda text, **extra: message(text, kind="supergroup", **extra)  # noqa: E731
+        for text in ("ask claude about it later", "lunch?"):
+            controller.handle(group(text), state)
+        self.assertEqual(self.calls, [])
+        controller.handle(group("hey Claude -- status?"), state)
+        controller.handle(group("ping @Ops_Bot please"), state)
+        controller.handle(group("and this", reply_to_message={"from": {"id": 42}}), state)
+        controller.handle(group("/status"), state)  # a /command is always for the bot
+        self.assertEqual([c[-1] for c in self.calls[:3]], ["status?", "ping  please", "and this"])
+        self.assertEqual(self.names()[3], "reply")
+
+    @unittest.expectedFailure  # one-letter shortcuts expand before the group address gate
+    def test_group_chatter_that_looks_like_a_shortcut_runs_nothing(self):
+        for text in ("x ls", "c you later", "t is fine", "s"):
+            controller.handle(message(text, kind="supergroup"), {"chat_id": OWNER})
+        self.assertEqual(self.calls, [])
+
+    def test_empty_address_name_answers_every_group_message(self):
+        with mock.patch.object(controller, "ADDRESS_NAME", ""):
+            self.assertEqual(controller.addressed(message("lunch?"), "lunch?"), (True, "lunch?"))
+
+
+class ReconcileJobsTests(unittest.TestCase):
+    """reconcile_jobs(): at startup every job still marked running is re-adopted, closed or flagged lost."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.jobs = controller.JobStore(f"{self.dir.name}/jobs.db")
+        patcher = mock.patch.object(controller, "JOBS", self.jobs)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_no_running_job_never_asks_claude(self):
+        with mock.patch.object(controller, "agents_state", side_effect=AssertionError("called")):
+            self.assertEqual(controller.reconcile_jobs(), [])
+
+    def test_each_agent_state_settles_its_job(self):
+        for job, agent in (("liv", "a1"), ("blk", "a2"), ("don", "a3"), ("fai", "a4"), ("gon", "a5")):
+            self.jobs.start(job, OWNER, None if job != "don" else 9, f"prompt {job}", agent)
+        agents = {"a1": {"state": "working"}, "a2": {"state": "blocked"}, "a3": {"state": "done"},
+                  "a4": {"state": "failed"}}  # a5 unknown to claude
+        with mock.patch.object(controller, "agents_state", return_value=agents):
+            messages = controller.reconcile_jobs()
+        status = {job: self.jobs.get(job)[4] for job in ("liv", "blk", "don", "fai", "gon")}
+        self.assertEqual(status, {"liv": "running", "blk": "running", "don": "completed",
+                                  "fai": "failed", "gon": "interrupted"})
+        self.assertEqual([(c, t) for c, t, _ in messages], [("5196806573", 9), ("5196806573", None),
+                                                           ("5196806573", None)])
+        self.assertIn("don done while the controller was restarting", messages[0][2])
+        self.assertIn("gon was lost", messages[2][2])
+
+
+class MainLoopTests(unittest.TestCase):
+    """main()'s polling loop: the offset it persists decides which updates are replayed after a crash."""
+
+    def test_a_crashing_update_is_skipped_and_the_rest_still_run(self):
+        controller.write_state({"chat_id": OWNER, "offset": 0})
+        batches = [[{"update_id": 1, "message": {"n": 1}}, {"update_id": 2, "message": {"n": 2}}],
+                   [{"update_id": 2, "message": {"n": 2}}]]
+        offsets, handled = [], []
+
+        def api(method, payload=None):
+            if method != "getUpdates":
+                return {}
+            offsets.append(payload["offset"])
+            if not batches:
+                raise KeyboardInterrupt
+            return batches.pop(0)
+
+        def handle(msg, state):
+            handled.append(msg["n"])
+            if msg["n"] == 1:
+                raise RuntimeError("boom")
+
+        quiet = {name: mock.DEFAULT for name in ("register_bot_commands", "write_hook_settings",
+                                                 "start_hook_server", "write_agent_card")}
+        with mock.patch.multiple(controller, api=api, handle=handle, reconcile_jobs=lambda: [], **quiet), \
+                mock.patch.object(controller.time, "sleep"), mock.patch("sys.stderr"):
+            controller.main()
+        self.assertEqual(handled, [1, 2])
+        self.assertEqual(offsets, [0, 2, 3])
+        self.assertEqual(controller.read_state()["offset"], 3)
 
 
 if __name__ == "__main__":
