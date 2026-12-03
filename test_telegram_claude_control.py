@@ -1,5 +1,6 @@
 """Tests for the agent-inbox consumer of telegram-claude-control.py."""
 import importlib.util
+import json
 import os
 import pathlib
 import tempfile
@@ -15,6 +16,25 @@ SPEC = importlib.util.spec_from_file_location("telegram_claude_control", MODULE_
 controller = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(controller)
 AGENT_INBOX = pathlib.Path(__file__).resolve().parent.parent / "agent-fleet" / "orchestrator" / "agent_inbox.py"
+
+
+class AgentCardTests(unittest.TestCase):
+    def test_card_defaults_and_inbox(self):
+        card = controller.agent_card("ops_bot", host="h")
+        self.assertEqual(card, {"name": "ops_bot", "telegram": "@ops_bot",
+                                "responsibility": "Claude Code on h driven from Telegram (@ops_bot)"})
+        self.assertEqual(controller.agent_card("ops_bot", "t", host="h", user="u")["inbox"], "u:t")
+
+    def test_write_replaces_dead_processes_cards_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            dead = pathlib.Path(d) / "999999999.json"
+            dead.write_text("{}")
+            alive = pathlib.Path(d) / f"{os.getppid()}.json"
+            alive.write_text("{}")
+            path = controller.write_agent_card({"telegram": "@b"}, d, pid=os.getpid())
+            self.assertEqual(json.loads(pathlib.Path(path).read_text()), {"telegram": "@b"})
+            self.assertFalse(dead.exists())
+            self.assertTrue(alive.exists())
 
 
 @unittest.skipUnless(AGENT_INBOX.exists(), "agent-fleet's agent_inbox.py is not checked out beside this repo")

@@ -1053,6 +1053,48 @@ def run_ask(chat_id, thread_id, prompt):
             reply(chat_id, _friendly_claude_error(error), thread_id)
 
 
+# Agent card: announced at startup so agent-fleet's census (agents.py list) finds this bot, its
+# @handle and its responsibility without a static fleet.json entry. One file per process,
+# <dir>/<pid>.json; the census trusts it only while that process lives and was started before it.
+AGENT_CARDS_DIR = os.environ.get("TELEGRAM_CLAUDE_AGENT_CARDS_DIR", os.path.expanduser("~/.local/state/agent-cards"))
+
+
+def agent_card(username, inbox_topic="", host=None, user=None):
+    """The card for a bot whose Telegram username is `username` (from getMe). Name and
+    responsibility: AGENT_NAME / RESPONSIBILITY in the config file (or TELEGRAM_CLAUDE_AGENT_NAME /
+    TELEGRAM_CLAUDE_RESPONSIBILITY), else the username and a generic sentence."""
+    host = host or socket.gethostname().split(".")[0]
+    card = {
+        "name": CFG.get("AGENT_NAME") or os.environ.get("TELEGRAM_CLAUDE_AGENT_NAME") or username,
+        "telegram": "@" + username,
+        "responsibility": CFG.get("RESPONSIBILITY") or os.environ.get("TELEGRAM_CLAUDE_RESPONSIBILITY")
+        or f"Claude Code on {host} driven from Telegram (@{username})",
+    }
+    if inbox_topic:
+        card["inbox"] = f"{user or os.environ.get('USER') or os.getlogin()}:{inbox_topic}"
+    return card
+
+
+def write_agent_card(card, directory=None, pid=None):
+    """Writes this process's card and removes the cards of processes that no longer run.
+    Returns the card's path."""
+    directory = directory or AGENT_CARDS_DIR
+    pid = pid or os.getpid()
+    os.makedirs(directory, exist_ok=True)
+    for name in os.listdir(directory):
+        stem = name[:-5] if name.endswith(".json") else ""
+        if stem.isdigit() and int(stem) != pid and not os.path.exists(f"/proc/{stem}"):
+            try:
+                os.remove(os.path.join(directory, name))
+            except OSError:
+                pass
+    path = os.path.join(directory, f"{pid}.json")
+    with open(path + ".tmp", "w", encoding="utf-8") as file:
+        json.dump(card, file)
+    os.replace(path + ".tmp", path)
+    return path
+
+
 INBOX = None  # the agent_inbox module, loaded when a topic is configured
 INBOX_TOPIC = ""
 INBOX_LOCK = None
@@ -1742,6 +1784,11 @@ def main():
             reply(chat_id, text, thread_id)
         except Exception as error:
             print(f"telegram-claude-control: startup job notice failed: {error}", file=sys.stderr, flush=True)
+    if BOT_IDENTITY.get("username"):
+        try:
+            write_agent_card(agent_card(BOT_IDENTITY["username"], INBOX_TOPIC))
+        except Exception as error:  # discovery only: the bot works without it
+            print(f"telegram-claude-control: agent card not written: {error}", file=sys.stderr, flush=True)
     while True:
         try:
             updates = api("getUpdates", {"offset": state.get("offset", 0), "timeout": 30, "allowed_updates": json.dumps(["message", "callback_query"])})

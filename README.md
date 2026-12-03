@@ -215,6 +215,17 @@ The bot loads `agent_inbox.py` from `TELEGRAM_CLAUDE_AGENT_INBOX_MODULE`
 (default `~/bin/agent_inbox.py`). Telegram bots cannot message other
 bots, so this inbox, not Telegram, is the agent-to-agent channel.
 
+## Agent card (discovery)
+
+At startup, once `getMe` has given the bot's username, the controller writes
+`~/.local/state/agent-cards/<pid>.json`: `{"name", "telegram", "responsibility", "inbox"}`.
+agent-fleet's `census.py` (and so `agents.py list`) reads it to list the bot with its
+`@handle` and responsibility, without any static entry in `fleet.json`. Set `AGENT_NAME` and
+`RESPONSIBILITY` in the config file (or `TELEGRAM_CLAUDE_AGENT_NAME` /
+`TELEGRAM_CLAUDE_RESPONSIBILITY`) to override the defaults: the bot's username and
+"Claude Code on HOST driven from Telegram (@bot)". Cards of processes that no longer run are
+removed at the next startup; the census ignores them anyway.
+
 ## Requirements
 
 - Python 3.9+; standard library only, no dependencies to install.
