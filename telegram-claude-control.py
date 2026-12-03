@@ -35,7 +35,9 @@ STATE_PATH = os.environ.get("TELEGRAM_CLAUDE_STATE", os.path.expanduser("~/.loca
 JOBS_DB_PATH = os.environ.get("TELEGRAM_CLAUDE_JOBS_DB", os.path.expanduser("~/.local/state/telegram-claude-control-jobs.db"))
 SESSION = os.environ.get("TELEGRAM_CLAUDE_SESSION", "claude")
 WORKSPACE = os.environ.get("TELEGRAM_CLAUDE_WORKSPACE", os.path.expanduser("~"))
-CLAUDE_BIN = os.environ.get("TELEGRAM_CLAUDE_BIN", os.path.expanduser("~/.local/bin/claude"))
+# Default: the `claude` on PATH (npm installs put it anywhere, e.g. a custom
+# npm prefix), else the native installer's ~/.local/bin/claude.
+CLAUDE_BIN = os.environ.get("TELEGRAM_CLAUDE_BIN") or shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
 # Root directory /projects discovers "projects" under: any direct
 # subdirectory that's a git repo with at least one remote.
 PROJECTS_DIR = os.environ.get("TELEGRAM_CLAUDE_PROJECTS_DIR", os.path.expanduser("~"))
