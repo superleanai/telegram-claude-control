@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import subprocess
 import tempfile
 import unittest
 
@@ -25,16 +26,34 @@ class AgentCardTests(unittest.TestCase):
                                 "responsibility": "Claude Code on h driven from Telegram (@ops_bot)"})
         self.assertEqual(controller.agent_card("ops_bot", "t", host="h", user="u")["inbox"], "u:t")
 
-    def test_write_replaces_dead_processes_cards_only(self):
+    def test_write_replaces_this_bots_dead_cards_and_keeps_other_bots_last_seen_card(self):
         with tempfile.TemporaryDirectory() as d:
-            dead = pathlib.Path(d) / "999999999.json"
-            dead.write_text("{}")
+            mine = pathlib.Path(d) / "999999999.json"  # a dead process: this bot's previous run
+            mine.write_text(json.dumps({"name": "b"}))
+            other = pathlib.Path(d) / "999999998.json"  # a dead process of another bot: its last-seen record
+            other.write_text(json.dumps({"name": "c"}))
             alive = pathlib.Path(d) / f"{os.getppid()}.json"
-            alive.write_text("{}")
-            path = controller.write_agent_card({"telegram": "@b"}, d, pid=os.getpid())
-            self.assertEqual(json.loads(pathlib.Path(path).read_text()), {"telegram": "@b"})
-            self.assertFalse(dead.exists())
+            alive.write_text(json.dumps({"name": "b"}))
+            path = controller.write_agent_card({"name": "b", "telegram": "@b"}, d, pid=os.getpid())
+            self.assertEqual(json.loads(pathlib.Path(path).read_text()), {"name": "b", "telegram": "@b"})
+            self.assertFalse(mine.exists())
+            self.assertTrue(other.exists())
             self.assertTrue(alive.exists())
+
+    def test_deploy_facts_name_the_unit_and_the_checkout(self):
+        with tempfile.TemporaryDirectory() as d:
+            cgroup = pathlib.Path(d) / "cgroup"
+            cgroup.write_text("0::/user.slice/user-1005.slice/user@1005.service/app.slice/telegram-claude-control.service\n")
+            repo = pathlib.Path(d) / "repo"
+            subprocess.run(["git", "init", "-q", "-b", "trunk", str(repo)], check=True)
+            (repo / "bot.py").write_text("")
+            facts = controller.deploy_facts(str(repo / "bot.py"), str(cgroup))
+            self.assertEqual(facts, {"backend": "claude", "unit": "telegram-claude-control",
+                                     "repo": str(repo.resolve()), "branch": "trunk"})
+            (repo / "sub").mkdir()
+            (repo / "sub" / "bot.py").write_text("")  # inside a bigger checkout (a host tracking / in git)
+            self.assertEqual(controller.deploy_facts(str(repo / "sub" / "bot.py"), "/nonexistent")["repo_kind"], "system")
+            self.assertEqual(controller.deploy_facts("/nonexistent/bot.py", "/nonexistent"), {"backend": "claude"})
 
 
 @unittest.skipUnless(AGENT_INBOX.exists(), "agent-fleet's agent_inbox.py is not checked out beside this repo")

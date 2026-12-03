@@ -218,13 +218,17 @@ bots, so this inbox, not Telegram, is the agent-to-agent channel.
 ## Agent card (discovery)
 
 At startup, once `getMe` has given the bot's username, the controller writes
-`~/.local/state/agent-cards/<pid>.json`: `{"name", "telegram", "responsibility", "inbox"}`.
-agent-fleet's `census.py` (and so `agents.py list`) reads it to list the bot with its
-`@handle` and responsibility, without any static entry in `fleet.json`. Set `AGENT_NAME` and
+`~/.local/state/agent-cards/<pid>.json`: `{"name", "telegram", "responsibility", "inbox",
+"backend", "unit", "repo", "branch", "repo_kind"}`. The last four say how to manage the bot: the systemd
+unit running it (from its cgroup) and the git checkout holding the script; `repo_kind: system` when that
+checkout is a bigger one (a host tracking `/` in git). agent-fleet's `census.py` (and so
+`agents.py list`, `fleet.py`) reads it to list and manage the bot with its `@handle` and
+responsibility, without any static entry in `fleet.json`. Set `AGENT_NAME` and
 `RESPONSIBILITY` in the config file (or `TELEGRAM_CLAUDE_AGENT_NAME` /
 `TELEGRAM_CLAUDE_RESPONSIBILITY`) to override the defaults: the bot's username and
-"Claude Code on HOST driven from Telegram (@bot)". Cards of processes that no longer run are
-removed at the next startup; the census ignores them anyway.
+"Claude Code on HOST driven from Telegram (@bot)". A card outlives its process: it is the bot's
+last-seen record, from which the census reports it down. Each startup removes only this bot's
+earlier cards; deleting a bot's card retires it.
 
 ## Requirements
 

@@ -1054,9 +1054,11 @@ def run_ask(chat_id, thread_id, prompt):
 
 
 # Agent card: announced at startup so agent-fleet's census (agents.py list) finds this bot, its
-# @handle and its responsibility without a static fleet.json entry. One file per process,
-# <dir>/<pid>.json; the census trusts it only while that process lives and was started before it.
+# @handle, its responsibility and how to manage it (fleet.py: unit, checkout) without a static fleet.json
+# entry. One file per process, <dir>/<pid>.json; the census trusts it as live only while that process runs
+# and was started before it, and reports the bot down from the card of a process that is gone.
 AGENT_CARDS_DIR = os.environ.get("TELEGRAM_CLAUDE_AGENT_CARDS_DIR", os.path.expanduser("~/.local/state/agent-cards"))
+BACKEND = "claude"
 
 
 def agent_card(username, inbox_topic="", host=None, user=None):
@@ -1075,9 +1077,39 @@ def agent_card(username, inbox_topic="", host=None, user=None):
     return card
 
 
+def deploy_facts(script=None, cgroup="/proc/self/cgroup"):
+    """What agent-fleet's fleet.py needs to update and restart this bot: the backend, the systemd unit
+    running it (from its cgroup), and the git checkout holding the script with its branch. A script
+    inside a bigger checkout (a host that tracks / in git) is `repo_kind: system`: fleet.py leaves it."""
+    facts = {"backend": BACKEND}
+    try:
+        with open(cgroup, encoding="utf-8") as file:
+            for line in file:
+                leaf = line.strip().rsplit("/", 1)[-1]
+                if leaf.endswith(".service"):
+                    facts["unit"] = leaf[:-len(".service")]
+    except OSError:
+        pass
+    here = os.path.dirname(os.path.realpath(script or __file__))
+
+    def git(*args):
+        try:
+            r = subprocess.run(["git", "-C", here, *args], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return r.stdout.strip() if r.returncode == 0 else ""
+
+    if top := git("rev-parse", "--show-toplevel"):
+        facts["repo"] = os.path.realpath(top)
+        facts["branch"] = git("symbolic-ref", "--short", "HEAD")  # "" when detached
+        if facts["repo"] != here:
+            facts["repo_kind"] = "system"
+    return facts
+
+
 def write_agent_card(card, directory=None, pid=None):
-    """Writes this process's card and removes the cards of processes that no longer run.
-    Returns the card's path."""
+    """Writes this process's card and removes the cards this bot's earlier, dead processes left.
+    A dead process's card of another bot stays: it is that bot's last-seen record. Returns the path."""
     directory = directory or AGENT_CARDS_DIR
     pid = pid or os.getpid()
     os.makedirs(directory, exist_ok=True)
@@ -1085,8 +1117,11 @@ def write_agent_card(card, directory=None, pid=None):
         stem = name[:-5] if name.endswith(".json") else ""
         if stem.isdigit() and int(stem) != pid and not os.path.exists(f"/proc/{stem}"):
             try:
-                os.remove(os.path.join(directory, name))
-            except OSError:
+                with open(os.path.join(directory, name), encoding="utf-8") as file:
+                    old = json.load(file)
+                if isinstance(old, dict) and old.get("name") == card.get("name"):
+                    os.remove(os.path.join(directory, name))
+            except (OSError, ValueError):
                 pass
     path = os.path.join(directory, f"{pid}.json")
     with open(path + ".tmp", "w", encoding="utf-8") as file:
@@ -1786,7 +1821,7 @@ def main():
             print(f"telegram-claude-control: startup job notice failed: {error}", file=sys.stderr, flush=True)
     if BOT_IDENTITY.get("username"):
         try:
-            write_agent_card(agent_card(BOT_IDENTITY["username"], INBOX_TOPIC))
+            write_agent_card({**agent_card(BOT_IDENTITY["username"], INBOX_TOPIC), **deploy_facts()})
         except Exception as error:  # discovery only: the bot works without it
             print(f"telegram-claude-control: agent card not written: {error}", file=sys.stderr, flush=True)
     while True:
